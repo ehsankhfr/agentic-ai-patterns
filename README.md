@@ -34,7 +34,8 @@ Practical Python examples of agentic AI patterns, from core LLM workflows to adv
 | Pattern | What it demonstrates |
 | --- | --- |
 | [Exception Handling and Recovery](03-capability-patterns/12-exception-handling-and-recovery/main.py) | Demonstrates reactive error handling (detection, backoff, fallback, circuit breakers, rollback and escalation), reflection-driven correction of failed generated SQL, and proactive health checks with durable SQLite checkpoints. Includes incident logging and controlled diagnostic fallbacks. |
-| [Human-in-the-Loop (HITL)](03-capability-patterns/13-human-in-the-loop/main.py) | Demonstrates three approaches: policy-controlled approval and revision, human clarification of missing facts, and persistent SQLite-backed pause/resume approval with duplicate execution prevention. All delivery is simulated. |
+| [Human-in-the-Loop (HITL)](03-capability-patterns/13-human-in-the-loop/main.py) | Demonstrates four approaches: policy-controlled approval and revision, human clarification, persistent SQLite-backed approval, and LangGraph interrupts for a simulated PR review. All delivery is simulated. |
+| [Retrieval-Augmented Generation (RAG)](03-capability-patterns/14-retrieval-augmented-generation/main.py) | Embeds example engineering policies with Ollama, searches a local Qdrant vector collection and generates answers with source citations. |
 
 ## Setup
 
@@ -46,13 +47,13 @@ Install [Ollama](https://ollama.com/download) for your operating system, then do
 ollama pull llama3.2
 ```
 
-The **Memory Management** pattern (`08-memory-management`) also uses a dedicated embedding model for semantic recall. Pull it once before running that pattern:
+The **Memory Management** pattern (`08-memory-management`) also uses a dedicated embedding model for semantic recall. The **RAG** pattern (`14-retrieval-augmented-generation`) requires the same model for document and query embeddings. Pull it once before running either pattern:
 
 ```bash
 ollama pull nomic-embed-text
 ```
 
-`nomic-embed-text` is a small (~274 MB) model that converts text to dense vectors. It enables true semantic search so that a query like "dinner suggestions" can match a stored fact like "user is vegetarian" — something bag-of-words similarity cannot do. If the model is not present, the pattern falls back to keyword-based cosine similarity automatically, but recall quality will be lower.
+`nomic-embed-text` is a small (~274 MB) model that converts text to dense vectors. It enables true semantic search so that a query like "dinner suggestions" can match a stored fact like "user is vegetarian" — something bag-of-words similarity cannot do. If the model is not present, the pattern falls back to keyword-based cosine similarity automatically, but recall quality will be lower. RAG does not fall back to keyword search; it requires successful embeddings.
 
 Make sure Ollama is running before launching any example. On macOS with Homebrew, you can manage it as a background service:
 
@@ -122,4 +123,4 @@ Omit `--install` if pytest and the tested projects' dependencies are already ins
 - Python 3.10 or later
 - Ollama running locally for all patterns
 - The `llama3.2` model (default), or another chat model configured in the example
-- The `nomic-embed-text` model — required for semantic recall in the Memory Management pattern; optional for all others
+- The `nomic-embed-text` model — required for dense semantic recall in Memory Management and for RAG; optional for other patterns
