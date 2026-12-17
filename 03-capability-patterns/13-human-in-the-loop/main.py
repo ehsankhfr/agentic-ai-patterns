@@ -7,8 +7,8 @@ exact draft, reject it, request changes, or take over. The harness, not the
 model, controls the simulated send operation. Missing decisions, exhausted
 revision budgets and model errors stop the workflow without sending.
 
-Three variations are available: approval/revision (default), clarification,
-and persistent pause/resume approval. Run with --demo for scripted human
+Four variations are available: approval/revision (default), clarification,
+persistent pause/resume approval, and a LangGraph PR-review approval flow. Run with --demo for scripted human
 decisions or without it for live CLI review.
 The model calls are real; customer emails and their delivery are simulated.
 """
@@ -171,7 +171,7 @@ def simulated_send(ticket: Ticket, draft: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--demo", action="store_true", help="Use scripted reviewer decisions")
-    parser.add_argument("--variation", choices=("approval", "clarification", "checkpoint", "all"),
+    parser.add_argument("--variation", choices=("approval", "clarification", "checkpoint", "langgraph", "all"),
                         default="approval", help="Choose a HITL variation")
     parser.add_argument("--db", default="hitl-approvals.sqlite3",
                         help="SQLite file for persistent approval")
@@ -179,6 +179,11 @@ def main() -> None:
                         default="propose")
     parser.add_argument("--request-id", help="ID returned by checkpoint proposal")
     args = parser.parse_args()
+
+    if args.variation == "langgraph":
+        from langgraph_review import langgraph_demo
+        langgraph_demo(llm_call, args.demo)
+        return
 
     from variations import checkpoint_cli, clarification_demo
 
@@ -217,6 +222,9 @@ def main() -> None:
         clarification_demo(llm_call, True)
         print("\n=== Variation 3: Persistent approval ===")
         checkpoint_cli(args, llm_call)
+        print("\n=== Variation 4: LangGraph PR review ===")
+        from langgraph_review import langgraph_demo
+        langgraph_demo(llm_call, True)
 
 
 if __name__ == "__main__":
