@@ -11,8 +11,9 @@ The code is in [main.py](main.py). A customer-support agent drafts emails with a
 | 1. Approval and revision | Review an exact draft; approve, reject, revise or take over. | Risky actions need a human gate before execution. |
 | 2. Human clarification | Supply missing facts before the agent completes a draft. | The agent cannot proceed without verified information. |
 | 3. Persistent approval | Review a stored proposal and resume it later. | A human may respond after the original process has stopped. |
+| 4. LangGraph approval | Interrupt a graph before publishing a PR-review comment; resume with a human decision. | An orchestration framework manages the pause and state. |
 
-The first variation lives in [main.py](main.py); the other two are implemented in [variations.py](variations.py). All share the same CLI and local model configuration.
+The first variation lives in [main.py](main.py); variations 2 and 3 are implemented in [variations.py](variations.py). Variation 4 is in [langgraph_review.py](langgraph_review.py). All share the same CLI and local model configuration.
 
 ## Variation 1: Approval and revision
 
@@ -91,6 +92,23 @@ flowchart TD
 
 The `ApprovalStore` uses conditional SQL updates so a pending or rejected request cannot execute, and a decision cannot overwrite an earlier decision. A single transaction changes the approved status to executed and writes the exact stored draft to an outbox row. Even concurrent resume attempts can record at most one simulated delivery. The outbox is the demo side effect, not a real email delivery service.
 
+## Variation 4: LangGraph approval for a PR review
+
+A code-review agent asks Ollama to draft feedback on a small sample diff. LangGraph checkpoints the draft and uses `interrupt()` to pause execution. A human reads the exact draft and provides a decision; the orchestrator resumes the same thread with `Command(resume=...)`. The model does not decide whether to publish, and it is not called again after approval.
+
+```mermaid
+flowchart TD
+    A([Sample PR diff]) --> D[Ollama drafts review comment]
+    D --> P[LangGraph saves state]
+    P --> H{Interrupt: human reviews exact draft}
+    H -->|approve| S([Simulated publish])
+    H -->|reject or invalid| R([Stop: no comment])
+    classDef human fill:#fde8c8,stroke:#d9822b,color:#000
+    class H human
+```
+
+This example uses open-source [LangGraph interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts) and its in-memory checkpointer. It demonstrates a framework-managed interruption/resumption without another database or server. Checkpoints exist only for this process; see variation 3 for persistent SQLite state across processes. The graph records the simulated comment in state; it never connects to GitHub, writes to a real PR, approves a PR, or merges code. A live integration must authenticate reviewers, use a durable checkpointer, bind approval to a PR revision and exact payload, and reconcile/idempotently perform writeback.
+
 ## Running it
 
 Start Ollama and pull the default model as described in the [setup instructions](../../README.md#setup). From the repository root:
@@ -110,7 +128,13 @@ python 03-capability-patterns/13-human-in-the-loop/main.py --variation clarifica
 # Variation 3: persistent approval, scripted walkthrough
 python 03-capability-patterns/13-human-in-the-loop/main.py --variation checkpoint --demo
 
-# All three variations in one run
+# Variation 4: LangGraph PR review (interactive approval)
+python 03-capability-patterns/13-human-in-the-loop/main.py --variation langgraph
+
+# Scripted approve and reject with real model drafts
+python 03-capability-patterns/13-human-in-the-loop/main.py --variation langgraph --demo
+
+# All four variations in one run
 python 03-capability-patterns/13-human-in-the-loop/main.py --variation all --demo
 ```
 
