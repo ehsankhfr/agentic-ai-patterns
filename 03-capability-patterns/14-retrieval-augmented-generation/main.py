@@ -1,21 +1,25 @@
 """Retrieval-augmented generation with Ollama and local Qdrant.
 
 Index sample engineering policies, retrieve semantically similar chunks and
-ask a local LLM to answer using those chunks. No cloud or Qdrant server needed.
+ask a local LLM to answer using those chunks. Qdrant runs on localhost by default.
 """
 import argparse
+import hashlib
 import json
 import math
+import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from dotenv import load_dotenv
 from qdrant_client import QdrantClient, models
 
 MODEL = "llama3.2"
 EMBED_MODEL = "nomic-embed-text"
-COLLECTION = "engineering_policies"
+QDRANT_URL = "http://127.0.0.1:6333"
+COLLECTION = "agentic_ai_patterns_rag"
 DOCS = Path(__file__).parent / "documents"
 NO_ANSWER = "Insufficient evidence in the retrieved documents."
 
@@ -49,11 +53,27 @@ def load_chunks(directory: Path, max_words: int = 160) -> list[Chunk]:
     return chunks
 
 
+def connect_qdrant(url: str, api_key: str | None = None) -> QdrantClient:
+    """Connect to the configured Qdrant server and check it is reachable."""
+    db = QdrantClient(url=url, api_key=api_key, timeout=10)
+    try:
+        db.get_collections()
+    except Exception:
+        db.close()
+        raise
+    return db
+
+
 class VectorIndex:
-    """A real Qdrant collection in embedded, ephemeral local mode."""
-    def __init__(self, embed: Callable[[str], list[float]]):
+    """Index the demo corpus in a dedicated, repeatable Qdrant collection."""
+    def __init__(self, embed: Callable[[str], list[float]], db: QdrantClient,
+                 collection_prefix: str = COLLECTION):
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", collection_prefix):
+            raise ValueError("Collection prefix must be 1–100 letters, digits, underscores or hyphens")
         self.embed = embed
-        self.db = QdrantClient(":memory:")
+        self.db = db
+        self.collection_prefix = collection_prefix
+        self.collection_name = ""
         self.dimension = 0
 
     def _embedding(self, text: str) -> list[float]:
@@ -73,12 +93,29 @@ class VectorIndex:
         dimension = len(vectors[0])
         if any(len(vector) != dimension for vector in vectors):
             raise ValueError("Inconsistent document embedding dimensions")
-        self.db.create_collection(
-            collection_name=COLLECTION,
-            vectors_config=models.VectorParams(size=dimension, distance=models.Distance.COSINE),
-        )
+        # Separate a changed corpus or embedding model into its own collection,
+        # rather than deleting an existing collection or leaving stale chunks.
+        signature = json.dumps({
+            "embedding_model": EMBED_MODEL,
+            "dimension": dimension,
+            "chunks": [(chunk.source, chunk.text) for chunk in chunks],
+        }, ensure_ascii=False, sort_keys=True)
+        fingerprint = hashlib.sha256(signature.encode("utf-8")).hexdigest()[:16]
+        self.collection_name = f"{self.collection_prefix}_{fingerprint}"
+        if self.db.collection_exists(self.collection_name):
+            config = self.db.get_collection(self.collection_name).config.params.vectors
+            if (not isinstance(config, models.VectorParams)
+                    or config.size != dimension
+                    or config.distance != models.Distance.COSINE):
+                raise ValueError("Existing collection has incompatible vector configuration")
+        else:
+            self.db.create_collection(
+                collection_name=self.collection_name,
+                vectors_config=models.VectorParams(size=dimension, distance=models.Distance.COSINE),
+            )
+        # Identical corpus/model runs upsert the same point IDs, not duplicates.
         self.db.upsert(
-            collection_name=COLLECTION,
+            collection_name=self.collection_name,
             points=[
                 models.PointStruct(id=i, vector=vector,
                                    payload={"source": chunk.source, "text": chunk.text})
@@ -94,7 +131,7 @@ class VectorIndex:
         if not question.strip() or top_k < 1 or not -1 <= min_score <= 1:
             raise ValueError("Provide a question, positive top_k and cosine threshold in [-1, 1]")
         points = self.db.query_points(
-            collection_name=COLLECTION,
+            collection_name=self.collection_name,
             query=self._embedding(question),
             limit=top_k,
             score_threshold=min_score,
@@ -130,43 +167,59 @@ def answer(question: str, hits: list[Hit],
 
 
 def main() -> None:
+    # Load only this pattern's optional .env; exported environment wins.
+    load_dotenv(Path(__file__).with_name(".env"))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("question", nargs="?", default="What is required before merging a pull request?")
     parser.add_argument("--top-k", type=int, default=3)
     parser.add_argument("--min-score", type=float, default=0.35,
                         help="Minimum cosine similarity (demo threshold, not confidence)")
+    parser.add_argument("--qdrant-url", default=os.getenv("QDRANT_URL", QDRANT_URL),
+                        help="Local Qdrant HTTP URL (default: %(default)s)")
+    parser.add_argument("--collection-prefix", default=os.getenv("QDRANT_COLLECTION", COLLECTION),
+                        help="Demo collection name prefix (default: %(default)s)")
     args = parser.parse_args()
     if not args.question.strip() or args.top_k < 1 or not -1 <= args.min_score <= 1:
         parser.error("Use a nonempty question, positive top-k and a min-score in [-1, 1]")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", args.collection_prefix):
+        parser.error("Collection prefix must be 1–100 letters, digits, underscores or hyphens")
 
-    from openai import OpenAI
-    client = OpenAI(base_url="http://localhost:11434/v1", api_key="ollama",
-                    timeout=30.0, max_retries=0)
-
-    def embed(text: str) -> list[float]:
-        return client.embeddings.create(model=EMBED_MODEL, input=text).data[0].embedding
-
-    def chat(prompt: str, system: str) -> str:
-        response = client.chat.completions.create(
-            model=MODEL,
-            messages=[{"role": "system", "content": system},
-                      {"role": "user", "content": prompt}],
-        )
-        return response.choices[0].message.content or ""
-
-    index = VectorIndex(embed)
+    # Fail before spending time embedding documents if Qdrant is unavailable.
     try:
-        chunks = load_chunks(DOCS)
-        index.index(chunks)
-        print(f"Indexed {len(chunks)} chunks from local documents in Qdrant.")
-        hits = index.retrieve(args.question, args.top_k, args.min_score)
-        print(f"\nQuestion: {args.question}\nRetrieved evidence:")
-        for i, hit in enumerate(hits, start=1):
-            print(f"[S{i}] {hit.source} | cosine similarity {hit.score:.3f}\n{hit.text}")
-        print(f"\nAnswer: {answer(args.question, hits, chat)}")
+        db = connect_qdrant(args.qdrant_url, os.getenv("QDRANT_API_KEY") or None)
+    except Exception as exc:
+        parser.exit(1, f"Cannot connect to Qdrant ({type(exc).__name__}). "
+                       "Start the local server with docker compose -f "
+                       "03-capability-patterns/14-retrieval-augmented-generation/compose.yaml up -d "
+                       "and verify the configured QDRANT_URL.\n")
+
+    try:
+        from openai import OpenAI
+
+        with OpenAI(base_url="http://localhost:11434/v1", api_key="ollama",
+                    timeout=30.0, max_retries=0) as client:
+            def embed(text: str) -> list[float]:
+                return client.embeddings.create(model=EMBED_MODEL, input=text).data[0].embedding
+
+            def chat(prompt: str, system: str) -> str:
+                response = client.chat.completions.create(
+                    model=MODEL,
+                    messages=[{"role": "system", "content": system},
+                              {"role": "user", "content": prompt}],
+                )
+                return response.choices[0].message.content or ""
+
+            index = VectorIndex(embed, db, args.collection_prefix)
+            chunks = load_chunks(DOCS)
+            index.index(chunks)
+            print(f"Indexed {len(chunks)} chunks in Qdrant collection {index.collection_name}.")
+            hits = index.retrieve(args.question, args.top_k, args.min_score)
+            print(f"\nQuestion: {args.question}\nRetrieved evidence:")
+            for i, hit in enumerate(hits, start=1):
+                print(f"[S{i}] {hit.source} | cosine similarity {hit.score:.3f}\n{hit.text}")
+            print(f"\nAnswer: {answer(args.question, hits, chat)}")
     finally:
-        index.close()
-        client.close()
+        db.close()
 
 
 if __name__ == "__main__":

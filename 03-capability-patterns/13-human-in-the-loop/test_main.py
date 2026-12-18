@@ -1,112 +1,75 @@
-"""Test the review gate without Ollama or external side effects."""
+"""Exercise real LangGraph interrupts without an Ollama server."""
 import unittest
+from unittest.mock import patch
 
-from main import Decision, Ticket, run_agent
+from langgraph.types import Command
+
+from main import SAMPLE_DIFF, build_review_graph, main
 
 
-class ReviewGateTests(unittest.TestCase):
+class LangGraphReviewTests(unittest.TestCase):
     def setUp(self):
-        self.ticket = Ticket("T-1", "Known facts", True)
-        self.sent = []
-        self.drafts = []
-        self.reviews = []
+        self.calls = []
+        self.config = {"configurable": {"thread_id": "test-review"}}
+        self.graph = build_review_graph(self.draft)
 
-    def draft(self, ticket, previous, feedback):
-        self.drafts.append((previous, feedback))
-        return "Revised draft" if feedback else "Initial draft"
+    def draft(self, prompt, system):
+        self.calls.append(prompt)
+        return "Use percent / 100."
 
-    def send(self, ticket, draft):
-        self.sent.append(draft)
+    def pause(self):
+        result = self.graph.invoke({"diff": SAMPLE_DIFF}, self.config)
+        self.assertEqual(result["status"], "pending")
+        self.assertEqual(result["published_comment"], "")
+        self.assertEqual(result["__interrupt__"][0].value["draft"], "Use percent / 100.")
+        return result
 
-    def run_with(self, *decisions, ticket=None, max_revisions=2):
-        choices = iter(decisions)
+    def test_approval_publishes_exact_draft_without_regenerating(self):
+        pending = self.pause()
+        result = self.graph.invoke(Command(resume="approve"), self.config)
+        self.assertEqual(result["status"], "published")
+        self.assertEqual(result["published_comment"], pending["draft"])
+        self.assertEqual(len(self.calls), 1)
 
-        def reviewer(ticket, draft):
-            self.reviews.append(draft)
-            return next(choices, Decision("unavailable"))
+    def test_rejection_does_not_publish(self):
+        self.pause()
+        result = self.graph.invoke(Command(resume="reject"), self.config)
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["published_comment"], "")
+        self.assertEqual(len(self.calls), 1)
 
-        return run_agent(ticket or self.ticket, self.draft, reviewer, self.send,
-                         max_revisions=max_revisions)
+    def test_unrecognized_response_fails_closed(self):
+        self.pause()
+        result = self.graph.invoke(Command(resume={"approved": True}), self.config)
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["published_comment"], "")
 
-    def test_approve_sends_exact_reviewed_draft(self):
-        result = self.run_with(Decision("approve"))
-        self.assertEqual(result.status, "sent")
-        self.assertEqual(self.sent, self.reviews)
-        self.assertEqual(self.sent, ["Initial draft"])
+    def test_model_failure_never_reaches_approval(self):
+        def fail(*args):
+            raise RuntimeError("model unavailable")
+        graph = build_review_graph(fail)
+        with self.assertRaises(RuntimeError):
+            graph.invoke({"diff": SAMPLE_DIFF}, self.config)
+        self.assertFalse(graph.get_state(self.config).values.get("published_comment"))
 
-    def test_reject_blocks_send(self):
-        self.assertEqual(self.run_with(Decision("reject")).status, "rejected")
-        self.assertEqual(self.sent, [])
-
-    def test_revision_requires_fresh_approval(self):
-        result = self.run_with(Decision("revise", "Clarify"), Decision("approve"))
-        self.assertEqual(result.status, "sent")
-        self.assertEqual(self.reviews, ["Initial draft", "Revised draft"])
-        self.assertEqual(self.drafts[1], ("Initial draft", "Clarify"))
-        self.assertEqual(self.sent, ["Revised draft"])
-
-    def test_revision_then_rejection_blocks_send(self):
-        result = self.run_with(Decision("revise", "Clarify"), Decision("reject"))
-        self.assertEqual(result.status, "rejected")
-        self.assertEqual(self.sent, [])
-
-    def test_revision_budget_blocks_send(self):
-        result = self.run_with(Decision("revise", "Clarify"), max_revisions=0)
-        self.assertEqual(result.status, "escalated")
-        self.assertEqual(self.sent, [])
-
-    def test_missing_feedback_blocks_send(self):
-        self.assertEqual(self.run_with(Decision("revise")).status, "escalated")
-        self.assertEqual(self.sent, [])
-
-    def test_takeover_blocks_send(self):
-        self.assertEqual(self.run_with(Decision("takeover")).status, "human_takeover")
-        self.assertEqual(self.sent, [])
-
-    def test_missing_or_invalid_decision_blocks_send(self):
-        for decision in (Decision("unavailable"), Decision("maybe"), None):
-            with self.subTest(decision=decision):
-                self.assertEqual(self.run_with(decision).status, "escalated")
-                self.assertEqual(self.sent, [])
-
-    def test_low_risk_policy_bypasses_review(self):
-        result = self.run_with(ticket=Ticket("T-2", "Known facts", False))
-        self.assertEqual(result.status, "sent")
-        self.assertEqual(self.reviews, [])
-        self.assertEqual(self.sent, ["Initial draft"])
-
-    def test_reviewer_error_blocks_send(self):
-        def broken(*args):
-            raise TimeoutError()
-
-        result = run_agent(self.ticket, self.draft, broken, self.send)
-        self.assertEqual(result.status, "escalated")
-        self.assertEqual(self.sent, [])
-
-    def test_model_error_blocks_send(self):
-        def broken(*args):
-            raise RuntimeError()
-
-        result = run_agent(self.ticket, broken, lambda *args: Decision("approve"), self.send)
-        self.assertEqual(result.status, "escalated")
-        self.assertEqual(self.sent, [])
-
-    def test_empty_draft_blocks_send(self):
-        result = run_agent(self.ticket, lambda *args: " ", lambda *args: Decision("approve"), self.send)
-        self.assertEqual(result.status, "escalated")
-        self.assertEqual(self.sent, [])
-
-    def test_delivery_error_is_not_retried(self):
-        attempts = []
-
-        def broken(ticket, draft):
-            attempts.append(draft)
-            raise TimeoutError()
-
-        result = run_agent(self.ticket, self.draft, lambda *args: Decision("approve"), broken)
-        self.assertEqual(result.status, "delivery_unknown")
-        self.assertEqual(attempts, ["Initial draft"])
+    def test_empty_model_draft_never_reaches_approval(self):
+        graph = build_review_graph(lambda *args: " ")
+        with self.assertRaises(ValueError):
+            graph.invoke({"diff": SAMPLE_DIFF}, self.config)
+        self.assertFalse(graph.get_state(self.config).values.get("published_comment"))
 
 
-if __name__ == "__main__":
-    unittest.main()
+class CliTests(unittest.TestCase):
+    @patch("main.langgraph_demo")
+    def test_default_runs_langgraph_interactively(self, demo):
+        with patch("sys.argv", ["main.py"]):
+            main()
+        demo.assert_called_once()
+        self.assertFalse(demo.call_args.args[1])
+
+    @patch("main.langgraph_demo")
+    def test_demo_runs_scripted_langgraph_decisions(self, demo):
+        with patch("sys.argv", ["main.py", "--demo"]):
+            main()
+        demo.assert_called_once()
+        self.assertTrue(demo.call_args.args[1])
