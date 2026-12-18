@@ -1,155 +1,58 @@
 # Human-in-the-Loop (HITL)
 
-An agent can draft a response or propose an action without being trusted to carry it out autonomously. Human-in-the-loop puts a person inside the workflow at a meaningful decision point. They can approve the exact proposal, reject it, ask the agent to revise it, or take ownership of the task.
+A code-review agent asks a local Ollama model to draft feedback on an illustrative pull-request diff. LangGraph checkpoints the draft and pauses with `interrupt()` so a human can review it. The orchestrator resumes the same thread with `Command(resume=...)` after the human explicitly approves or rejects the exact saved draft.
 
-The code is in [main.py](main.py). A customer-support agent drafts emails with a real local LLM; the email delivery is simulated. The harness enforces the approval policy independently of the model.
+This is the single HITL example in [main.py](main.py). The model drafts a proposed comment but has no publishing capability. Only the graph can record the approved comment, and it does not regenerate it after approval.
 
-## Variations
-
-| Variation | Human involvement | When to use |
-| --- | --- | --- |
-| 1. Approval and revision | Review an exact draft; approve, reject, revise or take over. | Risky actions need a human gate before execution. |
-| 2. Human clarification | Supply missing facts before the agent completes a draft. | The agent cannot proceed without verified information. |
-| 3. Persistent approval | Review a stored proposal and resume it later. | A human may respond after the original process has stopped. |
-
-The first variation lives in [main.py](main.py); the other two are implemented in [variations.py](variations.py). All share the same CLI and local model configuration.
-
-## Variation 1: Approval and revision
+## Flow
 
 ```mermaid
 flowchart TD
-    A([Ticket]) --> D[LLM drafts email]
-    D -->|error or empty draft| E[Escalate without sending]
-    D -->|valid nonempty draft| P{Review required by policy?}
-    P -->|no| S[Simulated send]
-    P -->|yes| H{Human reviews exact draft}
-    H -->|approve| S
-    H -->|reject| R([Rejected, no send])
-    H -->|take over| T([Human owns ticket])
-    H -->|revise| B{Revision budget and feedback available?}
-    B -->|yes| D
-    B -->|no| E
-    H -->|unavailable or invalid| E
-    S -->|success| O([Sent])
-    S -->|error| U([Delivery unknown, manual follow-up])
-    classDef human fill:#fde8c8,stroke:#d9822b,color:#000
-    class H,T,E human
-```
-
-| Decision | What happens |
-| --- | --- |
-| Auto-allow | The trusted ticket policy permits a low-risk draft to be sent without review. |
-| Approve | Send the exact draft that was reviewed, without another model call. |
-| Reject | Stop without sending. |
-| Revise | Feed the human's feedback and previous draft to the model; require fresh approval. |
-| Take over | Return the ticket and last draft to the human; the agent stops. |
-| Unavailable or invalid | Escalate without sending. |
-
-The revision limit is enforced in Python, not by a prompt. Each draft attempt and decision is recorded as an event in an in-memory audit trail; only the last draft is retained in the result. This is distinct from exception handling: human review is an intentional part of normal execution, not merely an emergency fallback.
-
-## Variation 2: Human clarification
-
-The shipment agent knows the order and carrier but does not have the tracking number. A deterministic check identifies the missing field. The model generates a question, a human supplies the answer, and the agent continues using the updated facts. If the human cannot answer, the agent escalates instead of inventing a tracking number.
-
-```mermaid
-flowchart TD
-    A([Shipment task]) --> C{Required fields present?}
-    C -->|no| Q[LLM generates clarification question]
-    Q --> H[Human supplies missing fact]
-    H -->|nonempty answer| F[Update known facts]
-    F --> C
-    H -->|blank or unavailable| E([Escalate])
-    C -->|yes| D[LLM drafts shipment update]
-    D --> O([Draft returned, not sent])
-    Q -->|model error| E
-    D -->|model error or empty draft| E
-    classDef human fill:#fde8c8,stroke:#d9822b,color:#000
-    class H,E human
-```
-
-The workflow is bounded by the number of required fields. The example checks for nonempty strings, not the truth of the human's answer or every factual claim in the model's draft. Production agents should validate supplied identifiers against trusted systems before use.
-
-## Variation 3: Persistent pause and resume
-
-A model drafts a support email. The harness stores its exact text and a unique request ID in SQLite with status `pending`. The process can exit. A reviewer opens the stored proposal later, approves or rejects it, and a separate execution step resumes the approved request. No regeneration is allowed after approval.
-
-```mermaid
-flowchart TD
-    A([Task]) --> D[LLM drafts email]
-    D --> P[(SQLite: pending)]
-    P --> W[Process exits / waits]
-    W --> H{Human decision}
-    H -->|approve| AP[(Approved)]
-    H -->|reject| R([Rejected])
-    H -->|no decision| W
-    AP --> X[Resume: atomic transaction]
-    X --> O[(Executed + simulated outbox)]
-    O --> B([Duplicate resume blocked])
+    A([Sample PR diff]) --> D[Ollama drafts review comment]
+    D --> P[LangGraph saves state]
+    P --> H{Interrupt: human reviews exact draft}
+    H -->|approve| S([Simulated publish])
+    H -->|reject or invalid| R([Stop: no comment])
     classDef human fill:#fde8c8,stroke:#d9822b,color:#000
     class H human
 ```
 
-The `ApprovalStore` uses conditional SQL updates so a pending or rejected request cannot execute, and a decision cannot overwrite an earlier decision. A single transaction changes the approved status to executed and writes the exact stored draft to an outbox row. Even concurrent resume attempts can record at most one simulated delivery. The outbox is the demo side effect, not a real email delivery service.
+1. Draft a review comment with Ollama using the supplied diff as data.
+2. Save the proposed comment in the graph state and expose it to the reviewer via a LangGraph interrupt.
+3. Resume the same checkpoint with the human's decision. Only `approve` permits publication; any other response stops the graph.
+4. Record the exact approved comment as a simulated publish. No real GitHub API call, approval, or merge is performed.
 
-## Running it
+## Run it
 
-Start Ollama and pull the default model as described in the [setup instructions](../../README.md#setup). From the repository root:
+Start Ollama and pull the default chat model as described in the [setup instructions](../../README.md#setup). From the repository root:
 
 ```bash
+ollama pull llama3.2
 pip install -r 03-capability-patterns/13-human-in-the-loop/requirements.txt
 
-# Interactive review in the terminal
+# Interactive: inspect the draft and type approve or reject.
 python 03-capability-patterns/13-human-in-the-loop/main.py
 
-# Scripted review decisions with real LLM calls
+# Scripted teaching walkthrough: one approval and one rejection.
 python 03-capability-patterns/13-human-in-the-loop/main.py --demo
-
-# Variation 2: human clarification (omit --demo for terminal input)
-python 03-capability-patterns/13-human-in-the-loop/main.py --variation clarification --demo
-
-# Variation 3: persistent approval, scripted walkthrough
-python 03-capability-patterns/13-human-in-the-loop/main.py --variation checkpoint --demo
-
-# All three variations in one run
-python 03-capability-patterns/13-human-in-the-loop/main.py --variation all --demo
 ```
 
-| Ticket | Scenario | Expected outcome in demo |
-| --- | --- | --- |
-| T-201 | Routine shipment update | Auto-allowed |
-| T-202 | Refund request | Approved and sent |
-| T-203 | Delayed delivery | Revised, reviewed again, then sent |
-| T-204 | Charge dispute | Rejected |
-| T-205 | Manager request | Human takeover |
-| T-206 | Reviewer unavailable | Escalated |
+The included sample diff changes the percent calculation in a discount function. The model should identify that the changed code no longer divides the percentage by 100. Actual draft wording varies.
 
-The expected outcomes assume the model successfully generates nonempty drafts. Model errors also escalate rather than silently bypassing the gate.
+This example uses the open-source [LangGraph interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts) API with an in-memory checkpointer. It demonstrates framework-managed pause/resume in one process without a separate database. Checkpoints do not survive a process restart.
 
-### Resume across separate processes
-
-Use the same database and copy the request ID printed by the first command. Choose a database path outside the repository or exclude it from version control.
+## Tests
 
 ```bash
-# Generate and persist the proposal (requires Ollama)
-python 03-capability-patterns/13-human-in-the-loop/main.py --variation checkpoint --checkpoint-action propose --db /tmp/hitl-approvals.sqlite3
-
-# View the proposal later (does not require Ollama)
-python 03-capability-patterns/13-human-in-the-loop/main.py --variation checkpoint --checkpoint-action show --db /tmp/hitl-approvals.sqlite3 --request-id REQUEST_ID
-
-# Review the exact draft and type approve or reject
-python 03-capability-patterns/13-human-in-the-loop/main.py --variation checkpoint --checkpoint-action decide --db /tmp/hitl-approvals.sqlite3 --request-id REQUEST_ID
-
-# Resume an approved proposal; repeated execution is blocked
-python 03-capability-patterns/13-human-in-the-loop/main.py --variation checkpoint --checkpoint-action execute --db /tmp/hitl-approvals.sqlite3 --request-id REQUEST_ID
+python -m unittest discover -s 03-capability-patterns/13-human-in-the-loop -v
 ```
 
-The demo uses a temporary database; the separate-process example persists the database you specify. SQLite is included in Python, so no extra dependency is needed.
+Tests exercise actual LangGraph interrupts and resumption with a mocked LLM. They check exact draft publication, rejection, invalid decisions, model failures and the CLI entry point without requiring Ollama.
 
 ## Production considerations
 
-- The demo uses a preassigned risk flag as trusted policy metadata. In production, classify risk using verified action types and permissions, and default to review when uncertain.
-- A prompt is not a safety boundary. The model never has access to the delivery function. Only the orchestration code can invoke it. The example checks for a nonempty draft but does not independently verify every factual claim.
-- Bind approval to an immutable action payload (including recipient and parameters), authorized reviewer identity, expiry and request ID. Persist decisions and enforce single-use authorization.
-- Variation 3 demonstrates durable resumption with a local SQLite database and a transactional simulated outbox. It does not implement authenticated reviewers, approval expiry, notifications, encrypted storage, or an external delivery worker. Real external side effects require idempotency and reconciliation; the local transaction alone cannot guarantee exactly-once external delivery.
-- Store an appropriate audit log, use idempotency keys for side effects, and reconcile ambiguous delivery failures before retrying.
-- Scripted decisions are for demonstrations only. Real deployment requires authenticated reviewers and actual approval decisions.
+- Authenticate reviewers and bind approval to an immutable action payload and the exact PR revision, along with reviewer identity, expiry and a unique request ID. Default to rejection when uncertain.
+- Use a durable checkpointer, an appropriate audit log, and idempotent writeback with reconciliation for ambiguous external delivery outcomes.
+- Keep model generation outside interrupt nodes because the node restarts on resume. Never expose the real publishing or merge function to the model.
+- A simulated publish is not a real PR review or approval. Scripted decisions are only for demonstrations.
+- See the separate [RAG pattern](../14-retrieval-augmented-generation/README.md) for retrieving supporting evidence before generation.
