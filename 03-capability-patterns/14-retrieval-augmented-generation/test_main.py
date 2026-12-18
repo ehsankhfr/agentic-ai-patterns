@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from qdrant_client import QdrantClient, models
 
-from main import (Chunk, Hit, NO_ANSWER, VectorIndex, answer, connect_qdrant,
+from main import (Chunk, Hit, NO_ANSWER, RagPolicy, VectorIndex, answer, connect_qdrant,
                   load_chunks, main)
 
 
@@ -60,6 +60,23 @@ class RagTests(unittest.TestCase):
         for response in ("Unsupported answer", "False source [S99]", "Mixed [S1] [S2]"):
             with self.subTest(response=response):
                 self.assertEqual(answer("review?", hits, lambda *args: response), NO_ANSWER)
+
+    def test_policy_rejects_evidence_below_policy_threshold(self):
+        policy = RagPolicy(min_score=0.8)
+        hit = Hit("review.md#chunk-1", "Review requires a human.", 0.6)
+
+        def unexpected(*args):
+            self.fail("Generation must not run below the policy threshold")
+
+        self.assertEqual(answer("review?", [hit], unexpected, policy), NO_ANSWER)
+
+    def test_policy_rejects_invalid_configuration(self):
+        with self.assertRaisesRegex(ValueError, "max_chunk_words"):
+            RagPolicy(max_chunk_words=0)
+        with self.assertRaisesRegex(ValueError, "top_k"):
+            RagPolicy(top_k=0)
+        with self.assertRaisesRegex(ValueError, "min_score"):
+            RagPolicy(min_score=2.0)
 
     def test_chunk_sources_and_size(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -1,7 +1,28 @@
 """Human-in-the-loop PR review: draft with Ollama, approve with LangGraph.
 
-The graph pauses before publishing; only an explicit human approval resumes
-the exact draft. Publishing is simulated and never contacts GitHub.
+This example demonstrates a fail-closed approval boundary between an AI draft
+and an external action. Its workflow is:
+
+1. A local Ollama `llama3.2` model reviews an illustrative PR diff and drafts
+   a concise review comment.
+2. LangGraph saves the draft in a checkpoint and pauses the graph with
+   `interrupt()`, exposing the exact draft to a human reviewer.
+3. The human resumes the same thread with `Command(resume=...)`. Only the exact
+   decision `"approve"` permits the publish step; every other decision rejects
+   the draft.
+4. Publication is simulated by copying the approved draft into graph state.
+   It never calls GitHub or performs a real approval or merge.
+
+Policies may be represented in both source documents and code. Natural-language
+instructions guide the model's draft, while executable code defines the trust
+boundary: the model receives no publishing tools, approval requires an explicit
+human decision, and the graph verifies approval again before recording the
+comment. Keeping generation outside the interrupt node is important because
+LangGraph restarts that node after resume.
+
+Interactive mode uses terminal input, while `--demo` runs scripted approval and
+rejection scenarios. In-memory checkpoints exist only for this process; Ollama
+must be running before a real model call is made.
 """
 import argparse
 from collections.abc import Callable
